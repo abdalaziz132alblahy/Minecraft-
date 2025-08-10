@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no" />
+<title>Mini Voxel — Minecraft-like (mobile friendly)</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#87CEEB;}
+  #ui { position: absolute; left:0; right:0; top:0; bottom:0; pointer-events:none; }
+  #hud { position:absolute; left:10px; top:10px; color:#111; font-family:system-ui,Arial; pointer-events:none; }
+  /* Mobile controls */
+  .touch-btn { position:absolute; width:60px; height:60px; border-radius:50%; background:rgba(255,255,255,0.35);
+               backdrop-filter: blur(3px); pointer-events:auto; display:flex; align-items:center; justify-content:center; font-weight:bold; }
+  #joy { left:10px; bottom:90px; width:120px; height:120px; border-radius:50%; background:rgba(0,0,0,0.15); pointer-events:auto; }
+  #btn-place { right:20px; bottom:160px; }
+  #btn-remove { right:20px; bottom:80px; }
+  #btn-jump { right:100px; bottom:120px; }
+  #info { position:absolute; left:50%; transform:translateX(-50%); bottom:12px; background:rgba(255,255,255,0.6); padding:6px 10px; border-radius:8px; pointer-events:none; font-family:system-ui,Arial; }
+  canvas{display:block;}
+</style>
+</head>
+<body>
+<div id="ui">
+  <div id="hud">Blocks: <span id="blocksCount">∞</span></div>
+  <div id="info">Tap to look. Tap place/remove buttons. Long-press remove (mobile).</div>
+
+  <!-- mobile buttons -->
+  <div id="joy" class="touch-btn" style="position:absolute;">
+    <div id="joyInner" style="width:60px;height:60px;border-radius:50%;background:rgba(255,255,255,0.6)"></div>
+  </div>
+  <div id="btn-place" class="touch-btn" style="position:absolute;">+</div>
+  <div id="btn-remove" class="touch-btn" style="position:absolute;">−</div>
+  <div id="btn-jump" class="touch-btn" style="position:absolute;">▲</div>
+</div>
+
+<script src="https://unpkg.com/three@0.154.0/build/three.min.js"></script>
+
+<script>
+/*
+Mini voxel world using Three.js.
+- Single block type.
+- Small performance-minded grid.
+- Mobile touch support (virtual joystick + buttons).
+*/
+
+let scene, camera, renderer;
+let raycaster = new THREE.Raycaster();
+let pointer = new THREE.Vector2();
+let world = {}; // store blocks: key "x,y,z" -> mesh
+const BLOCK_SIZE = 1;
+const WORLD_X = 24, WORLD_Z = 24, MAX_HEIGHT = 6;
+let playerPos = new THREE.Vector3(0, 8, 0);
+let velocity = new THREE.Vector3();
+let canJump = false;
+let yaw = 0, pitch = 0;
+let clock = new THREE.Clock();
+let move = { f:0, b:0, l:0, r:0 };
+let isPointerDown = false;
+let placing = false;
+let removing = false;
+let touchMode = /Mobi|Android/i.test(navigator.userAgent);
+
+init();
+animate();
+
+function init(){
+  scene = new THREE.Scene();
+  scene.fog = new THREE.FogExp2(0x87CEEB, 0.03);
+
+  camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.1, 200);
+  camera.position.copy(playerPos);
+
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setSize(innerWidth, innerHeight);
+  document.body.appendChild(renderer.domElement);
+
+  // light
+  const sun = new THREE.DirectionalLight(0xffffff, 0.95);
+  sun.position.set(30,50,20);
+  scene.add(sun);
+  scene.add(new THREE.AmbientLight(0xffffff, 0.35));
+
+  // simple ground blocks (height map)
+  for(let x = -WORLD_X/2; x < WORLD_X/2; x++){
+    for(let z = -WORLD_Z/2; z < WORLD_Z/2; z++){
+      let h = Math.floor(2 + Math.abs(Math.sin((x*7.1+z*3.2)/6))*MAX_HEIGHT*Math.random());
+      for(let y = 0; y < h; y++){
+        addBlock(x, y, z);
+      }
+    }
+  }
+
+  // skybox-ish ground plane far away
+  const groundMat = new THREE.MeshBasicMaterial({ color: 0x7ec850 });
+  const plane = new THREE.Mesh(new THREE.PlaneGeometry(1000,1000), groundMat);
+  plane.rotation.x = -Math.PI/2;
+  plane.position.y = -0.5;
+  scene.add(plane);
+
+  // event listeners
+  window.addEventListener('resize', ()=>{ camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth,innerHeight); });
+
+  if(!touchMode){
+    // desktop: pointer lock for look
+    renderer.domElement.addEventListener('click', ()=>{ if(document.pointerLockElement!==renderer.domElement){ renderer.domElement.requestPointerLock(); }});
+    document.addEventListener('pointerlockchange', ()=> {
+      if(document.pointerLockElement === renderer.domElement){
+        document.addEventListener('mousemove', onMouseMove);
+      } else {
+        document.removeEventListener('mousemove', onMouseMove);
+      }
+    });
+    window.addEventListener('mousedown', ()=> isPointerDown=true);
+    window.addEventListener('mouseup', ()=> isPointerDown=false);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    renderer.domElement.addEventListener('click', onClick);
+  } else {
+    setupMobileUI();
+  }
+
+  // simple ground collision box (so we don't fall below)
+}
+
+function addBlock(x,y,z){
+  const key = `${x},${y},${z}`;
+  if(world[key]) return;
+  const g = new THREE.BoxGeometry(BLOCK_SIZE,BLOCK_SIZE,BLOCK_SIZE);
+  // different color by y
+  const color = new THREE.Color().setHSL(0.25 - (y/20), 0.6, 0.5);
+  const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color }));
+  m.position.set(x*BLOCK_SIZE + BLOCK_SIZE/2, y*BLOCK_SIZE + BLOCK_SIZE/2, z*BLOCK_SIZE + BLOCK_SIZE/2);
+  scene.add(m);
+  world[key] = m;
+}
+
+function removeBlock(x,y,z){
+  const key = `${x},${y},${z}`;
+  const m = world[key];
+  if(!m) return;
+  scene.remove(m);
+  m.geometry.dispose();
+  if(m.material) m.material.dispose();
+  delete world[key];
+}
+
+function onMouseMove(e){
+  yaw -= e.movementX * 0.002;
+  pitch -= e.movementY * 0.002;
+  pitch = Math.max(-Math.PI/2 + 0.1, Math.min(Math.PI/2 - 0.1, pitch));
+}
+
+function onKeyDown(e){
+  if(e.code === 'KeyW') move.f = 1;
+  if(e.code === 'KeyS') move.b = 1;
+  if(e.code === 'KeyA') move.l = 1;
+  if(e.code === 'KeyD') move.r = 1;
+  if(e.code === 'Space' && canJump){ velocity.y = 6; canJump=false; }
+}
+
+function onKeyUp(e){
+  if(e.code === 'KeyW') move.f = 0;
+  if(e.code === 'KeyS') move.b = 0;
+  if(e.code === 'KeyA') move.l = 0;
+  if(e.code === 'KeyD') move.r = 0;
+}
+
+function onClick(e){
+  // select a block with raycast from camera
+  pointer.x = ( e.clientX / innerWidth ) * 2 - 1;
+  pointer.y = - ( e.clientY / innerHeight ) * 2 + 1;
+  raycaster.setFromCamera(pointer, camera);
+  const intersects = raycaster.intersectObjects(Object.values(world));
+  if(intersects.length){
+    const hit = intersects[0];
+    if(e.shiftKey) {
+      // place block on face
+      const p = hit.point.clone().add(hit.face.normal.clone().multiplyScalar(0.6));
+      const bx = Math.floor(p.x / BLOCK_SIZE);
+      const by = Math.floor(p.y / BLOCK_SIZE);
+      const bz = Math.floor(p.z / BLOCK_SIZE);
+      addBlock(bx, by, bz);
+    } else {
+      // remove clicked
+      const obj = hit.object;
+      const pos = obj.position;
+      const bx = Math.floor((pos.x - BLOCK_SIZE/2)/BLOCK_SIZE + 0.0001);
+      const by = Math.floor((pos.y - BLOCK_SIZE/2)/BLOCK_SIZE + 0.0001);
+      const bz = Math.floor((pos.z - BLOCK_SIZE/2)/BLOCK_SIZE + 0.0001);
+      removeBlock(bx, by, bz);
+    }
+  } else {
+    // click into empty space -> place block a bit in front
+    const forward = new THREE.Vector3(0,0,-1).applyQuaternion(camera.quaternion);
+    const p = camera.position.clone().add(forward.multiplyScalar(4));
+    const bx = Math.floor(p.x / BLOCK_SIZE);
+    const by = Math.floor(p.y / BLOCK_SIZE);
+    const bz = Math.floor(p.z / BLOCK_SIZE);
+    addBlock(bx, by, bz);
+  }
+}
+
+// Mobile UI handling: joystick and buttons
+function setupMobileUI(){
+  const joy = document.getElementById('joy');
+  let origin = null;
+  joy.addEventListener('touchstart', (ev)=>{ ev.preventDefault(); origin = ev.touches[0]; }, {passive:false});
+  joy.addEventListener('touchmove', (ev)=>{ ev.preventDefault(); const t = ev.touches[0]; const dx = t.clientX - origin.clientX; const dy = t.clientY - origin.clientY;
+    const nx = Math.max(-50, Math.min(50, dx)); const ny = Math.max(-50, Math.min(50, dy));
+    document.getElementById('joyInner').style.transform = `translate(${nx/2}px, ${ny/2}px)`;
+    move.f = (ny < -10) ? 1 : 0;
+    move.b = (ny > 10) ? 1 : 0;
+    move.l = (nx < -10) ? 1 : 0;
+    move.r = (nx > 10) ? 1 : 0;
+  }, {passive:false});
+  joy.addEventListener('touchend', ()=>{ document.getElementById('joyInner').style.transform='translate(0,0)'; move = {f:0,b:0,l:0,r:0}; });
+
+  // place button
+  document.getElementById('btn-place').addEventListener('touchstart', (ev)=>{ ev.preventDefault(); mobilePlace(); }, {passive:false});
+  // remove button (long press to remove)
+  let rmTimer = null;
+  document.getElementById('btn-remove').addEventListener('touchstart', (ev)=>{ ev.preventDefault(); rmTimer = setTimeout(()=>{ mobileRemove(); }, 250); }, {passive:false});
+  document.getElementById('btn-remove').addEventListener('touchend', ()=>{ clearTimeout(rmTimer); }, {passive:false});
+  // jump
+  document.getElementById('btn-jump').addEventListener('touchstart', (ev)=>{ ev.preventDefault(); if(canJump){ velocity.y = 6; canJump=false; } }, {passive:false});
+
+  // touch to look: drag on right half
+  let lastTouch = null;
+  renderer.domElement.addEventListener('touchstart', (e)=>{ if(e.touches[0].clientX > innerWidth/2){ lastTouch = e.touches[0]; } }, {passive:false});
+  renderer.domElement.addEventListener('touchmove', (e)=>{ if(!lastTouch) return; const t = e.touches[0]; const dx = t.clientX - lastTouch.clientX; const dy = t.clientY - lastTouch.clientY;
+    yaw -= dx * 0.005; pitch -= dy * 0.005; pitch = Math.max(-Math.PI/2+0.1, Math.min(Math.PI/2-0.1, pitch));
+    lastTouch = t;
+  }, {passive:false});
+  renderer.domElement.addEventListener('touchend', ()=>{ lastTouch = null; }, {passive:false});
+}
+
+function mobilePlace(){
+  // cast from camera center
+  raycaster.setFromCamera({x:0,y:0}, camera);
+  const intersects = raycaster.intersectObjects(Object.values(world));
+  if(intersects.length){
+    const hit = intersects[0];
+    const p = hit.point.clone().add(hit.face.normal.clone().multiplyScalar(0.6));
+    const bx = Math.floor(p.x / BLOCK_SIZE);
+    const by = Math.floor(p.y / BLOCK_SIZE);
+    const bz = Math.floor(p.z / BLOCK_SIZE);
+    addBlock(bx, by, bz);
+  } else {
+    const forward = new THREE.Vector3(0,0,-1).applyQuaternion(camera.quaternion);
+    const p = camera.position.clone().add(forward.multiplyScalar(4));
+    addBlock(Math.floor(p.x/BLOCK_SIZE), Math.floor(p.y/BLOCK_SIZE), Math.floor(p.z/BLOCK_SIZE));
+  }
+}
+
+function mobileRemove(){
+  raycaster.setFromCamera({x:0,y:0}, camera);
+  const intersects = raycaster.intersectObjects(Object.values(world));
+  if(intersects.length){
+    const hit = intersects[0];
+    const obj = hit.object;
+    const pos = obj.position;
+    const bx = Math.floor((pos.x - BLOCK_SIZE/2)/BLOCK_SIZE + 0.0001);
+    const by = Math.floor((pos.y - BLOCK_SIZE/2)/BLOCK_SIZE + 0.0001);
+    const bz = Math.floor((pos.z - BLOCK_SIZE/2)/BLOCK_SIZE + 0.0001);
+    removeBlock(bx, by, bz);
+  }
+}
+
+function animate(){
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.05, clock.getDelta());
+
+  // apply rotation to camera
+  camera.quaternion.setFromEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
+
+  // movement relative to camera
+  const forward = new THREE.Vector3(0,0,-1).applyQuaternion(camera.quaternion);
+  const right = new THREE.Vector3(1,0,0).applyQuaternion(camera.quaternion);
+  forward.y = 0; right.y = 0; forward.normalize(); right.normalize();
+
+  let accel = new THREE.Vector3();
+  accel.add(forward.clone().multiplyScalar(move.f - move.b));
+  accel.add(right.clone().multiplyScalar(move.r - move.l));
+  if(accel.lengthSq() > 0) accel.normalize().multiplyScalar(12);
+  // simple physics
+  velocity.x += (accel.x - velocity.x*6) * dt;
+  velocity.z += (accel.z - velocity.z*6) * dt;
+  velocity.y -= 9.8 * dt;
+
+  // integrate
+  playerPos.x += velocity.x * dt;
+  playerPos.y += velocity.y * dt;
+  playerPos.z += velocity.z * dt;
+
+  // simple floor collision: don't fall below y=1
+  if(playerPos.y <= 1.0){
+    velocity.y = 0;
+    playerPos.y = 1.0;
+    canJump = true;
+  }
+
+  camera.position.copy(playerPos);
+
+  renderer.render(scene, camera);
+}
+</script>
+</body>
+</html>
